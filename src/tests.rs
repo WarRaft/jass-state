@@ -902,3 +902,152 @@ endfunction
     assert!(s.problems.is_empty(), "{:?}", s.problems);
     assert_eq!(s.globals["udg_log"], "\"0:-ap=-AP;1:go=let's GO;1:=let's GO;\"");
 }
+
+/// A host that runs natives as the virtual one and tells a recorder each
+/// call: what a host with the game does.
+struct Told {
+    host: crate::host::Virtual,
+    recorder: Recorder,
+}
+
+impl jass_vm::vm::Host for Told {
+    fn native(&mut self, vm: &jass_vm::vm::Vm, n: u32, args: Vec<jass_vm::vm::Value>) -> Result<jass_vm::vm::Value, jass_vm::vm::Stop> {
+        let v = self.host.native(vm, n, args.clone())?;
+        let native = &vm.program.natives[n as usize];
+        self.recorder.native(vm, &native.name, native.returns, &args, &v);
+        Ok(v)
+    }
+    fn execute(&mut self, vm: &jass_vm::vm::Vm, f: u32) -> Result<(), jass_vm::vm::Stop> {
+        self.recorder.execute(vm, f);
+        self.host.execute(vm, f)
+    }
+    fn handle(&mut self, id: u32, hold: bool) {
+        self.host.handle(id, hold)
+    }
+}
+
+/// Told each call, a recorder leaves the state the virtual host does: the
+/// same objects, names, calls and globals.
+#[test]
+fn a_recorder_leaves_the_virtual_hosts_state() {
+    let src = "globals
+    trigger gg_trg_T = null
+    unit udg_u = null
+    group udg_g = null
+endglobals
+function config takes nothing returns nothing
+endfunction
+function main takes nothing returns nothing
+    set gg_trg_T = CreateTrigger()
+    call TriggerRegisterTimerEvent(gg_trg_T, 2.0, false)
+    set udg_u = CreateUnit(Player(1), 1213484355, 10.0, 20.0, 90.0)
+    call SetUnitColor(udg_u, ConvertPlayerColor(3))
+    set udg_g = CreateGroup()
+    call GroupAddUnit(udg_g, udg_u)
+    call SetCameraBounds(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
+endfunction
+";
+    let common = format!("{WORLD}
+type playercolor extends handle
+native ConvertPlayerColor takes integer i returns playercolor
+native SetUnitColor takes unit whichUnit, playercolor whichColor returns nothing
+native GroupAddUnit takes group whichGroup, unit whichUnit returns nothing
+native SetCameraBounds takes real x1, real y1, real x2, real y2, real x3, real y3, real x4, real y4 returns nothing
+");
+    let program = wc3_build::bytecode::strict(&[("common.j", common.as_bytes()), ("war3map.j", src.as_bytes())]).unwrap();
+    let vm = jass_vm::vm::Vm::new(std::rc::Rc::new(program), jass_vm::vm::IEEE);
+    let mut told = Told { host: Default::default(), recorder: Recorder::default() };
+    for f in [vm.program.init, vm.program.function("main").unwrap()] {
+        let mut t = vm.thread(f, Vec::new(), &mut told);
+        vm.run(&mut t, &mut told, 1_000_000);
+    }
+    let recorded = told.recorder.state(&vm);
+    let virtual_ = state(common.as_bytes(), b"", src.as_bytes(), 0.0).unwrap();
+    assert_eq!(recorded.objects, virtual_.objects);
+    assert_eq!(recorded.world, virtual_.world);
+    assert_eq!(recorded.globals, virtual_.globals);
+    let back = State::from_json(&recorded.to_json()).unwrap();
+    assert_eq!((back.objects, back.world, back.globals), (recorded.objects, recorded.world, recorded.globals));
+}
+
+/// A host as the game is: `Convert*(n)` gives `n` itself, a handle made a
+/// new number; each call told the recorder.
+#[derive(Default)]
+struct GameLike {
+    next: u32,
+    recorder: Recorder,
+}
+
+impl jass_vm::vm::Host for GameLike {
+    fn native(&mut self, vm: &jass_vm::vm::Vm, n: u32, args: Vec<jass_vm::vm::Value>) -> Result<jass_vm::vm::Value, jass_vm::vm::Stop> {
+        use jass_vm::vm::{Ty, Value};
+        let native = &vm.program.natives[n as usize];
+        let v = match native.returns {
+            Ty::Handle if native.name == "Player" => match args.first() {
+                Some(Value::Int(i)) => Value::Handle(100 + *i as u32),
+                _ => Value::Handle(0),
+            },
+            Ty::Handle if native.name.starts_with("Convert") => match args.first() {
+                Some(Value::Int(i)) => Value::Handle(*i as u32),
+                _ => Value::Handle(0),
+            },
+            Ty::Handle => {
+                self.next += 1;
+                Value::Handle(1000 + self.next)
+            }
+            t => t.zero(),
+        };
+        self.recorder.native(vm, &native.name, native.returns, &args, &v);
+        Ok(v)
+    }
+    fn execute(&mut self, _vm: &jass_vm::vm::Vm, _f: u32) -> Result<(), jass_vm::vm::Stop> {
+        Ok(())
+    }
+    fn handle(&mut self, _id: u32, _hold: bool) {}
+}
+
+/// The game's `Convert*` values are their numbers: told apart by their
+/// types (an alliance type 3 isn't a player colour 3), 0 one too.
+#[test]
+fn a_recorder_tells_numbers_of_types_apart() {
+    let common = "type agent extends handle
+type player extends agent
+type widget extends agent
+type unit extends widget
+type playercolor extends handle
+type alliancetype extends handle
+native Player takes integer number returns player
+native CreateUnit takes player id, integer unitid, real x, real y, real face returns unit
+native ConvertPlayerColor takes integer i returns playercolor
+native ConvertAllianceType takes integer i returns alliancetype
+native SetUnitColor takes unit whichUnit, playercolor whichColor returns nothing
+native SetPlayerAlliance takes player sourcePlayer, player otherPlayer, alliancetype whichAllianceSetting, boolean value returns nothing
+globals
+    constant playercolor PLAYER_COLOR_RED = ConvertPlayerColor(0)
+    constant playercolor PLAYER_COLOR_YELLOW = ConvertPlayerColor(3)
+    constant alliancetype ALLIANCE_SHARED_XP = ConvertAllianceType(3)
+endglobals
+";
+    let src = "globals
+    unit udg_u = null
+endglobals
+function main takes nothing returns nothing
+    set udg_u = CreateUnit(Player(1), 1213484355, 10.0, 20.0, 90.0)
+    call SetUnitColor(udg_u, PLAYER_COLOR_YELLOW)
+    call SetUnitColor(udg_u, PLAYER_COLOR_RED)
+    call SetPlayerAlliance(Player(1), Player(2), ALLIANCE_SHARED_XP, true)
+endfunction
+";
+    let program = wc3_build::bytecode::strict(&[("common.j", common.as_bytes()), ("war3map.j", src.as_bytes())]).unwrap();
+    let vm = jass_vm::vm::Vm::new(std::rc::Rc::new(program), jass_vm::vm::IEEE);
+    let mut host = GameLike { recorder: Recorder::new(&[common.as_bytes(), src.as_bytes()]), ..Default::default() };
+    for f in [vm.program.init, vm.program.function("main").unwrap()] {
+        let mut t = vm.thread(f, Vec::new(), &mut host);
+        vm.run(&mut t, &mut host, 1_000_000);
+    }
+    let s = host.recorder.state(&vm);
+    assert_eq!(s.objects["udg_u"], ["SetUnitColor(udg_u, PLAYER_COLOR_YELLOW)", "SetUnitColor(udg_u, PLAYER_COLOR_RED)"]);
+    assert_eq!(s.objects["Player(1)"], ["SetPlayerAlliance(Player(1), Player(2), ALLIANCE_SHARED_XP, true)"]);
+    assert_eq!(s.globals["PLAYER_COLOR_RED"], "PLAYER_COLOR_RED");
+    assert_eq!(s.globals["ALLIANCE_SHARED_XP"], "ALLIANCE_SHARED_XP");
+}

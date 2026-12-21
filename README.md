@@ -5,7 +5,10 @@ matched by what they do ([`tree`](src/tree.rs)), its `config` and `main`
 run on [jass-vm](../jass-vm) with a host that has no game, leaving a
 virtual map ([`host`](src/host.rs)), and two scripts compared by what they
 leave, whatever their order and names ([`compare`](src/compare.rs)).
-Used by wc3-mcp's `jass_tree` and `jass_state`.
+The same state written by the game itself: wc3-run told each native its
+map's script asks ([`record`](src/record.rs)), so the host's state and the
+game's compare. Used by wc3-mcp's `jass_tree` and `jass_state`, and by
+wc3-run (`WC3RUN_STATE`).
 
 ## At a glance
 
@@ -17,6 +20,10 @@ Used by wc3-mcp's `jass_tree` and `jass_state`.
 - `renames(here, there)`: the names `there` has for what `here` names
   otherwise; `State::renamed`; `families(texts)`; `compare(here, there,
   keep_machinery, &families)` → `Comparison`.
+- `Recorder::new(texts)`, then `native(vm, name, returns, args, value)` for
+  each native the game answered and `execute(vm, f)` for each
+  `ExecuteFunc`; `state(vm)` → the `State`. `State::to_json` /
+  `from_json` (the file wc3-run writes).
 - `functions` / `functions_as(text, Options, dialect)`: each function's
   calls, references, reads, sets, callers, anonymized tree and hash;
   `line_diff`.
@@ -39,7 +46,12 @@ Used by wc3-mcp's `jass_tree` and `jass_state`.
 - Done: objects and calls, hashtables, units, destructables, items and
   their enumerations, groups and forces, time (timers, timer events,
   waits), deaths and regions, players, chat; comparisons with renames,
-  machinery left out, objects made alike paired, struct instances paired.
+  machinery left out, objects made alike paired, struct instances paired;
+  the game's state recorded (`Recorder`: the same as the host's on the
+  host's own natives, a test; in the game: BootyBay, Last Guards).
+- The recorder can't know a group's members the game's enumerations put
+  in (only `GroupAddUnit`, `GroupRemoveUnit`, `GroupClear` and the
+  force's are kept).
 - Not modelled: a player leaving, attacks, casts, items picked, orders,
   abilities.
 
@@ -159,3 +171,27 @@ formula of the radians gives its digits); 12 `ForGroupBJ` of a new group
 lowered to a `FirstOfGroup` loop with the group destroyed (the build's
 leak fix), 4 globals of its own for the same in destructable
 enumerations.
+
+### Recording the game's state
+
+The rule of the host's default path, on the game's answers: a native that
+only reads (`worked_out` and every `Get*`/`Is*`... the host gives the same
+object for the same call) is the same object for the same handle; one that
+makes something (no read) a new object, even if the game gives a number
+used before (the old one destroyed); its call goes on the first handle
+argument's object (a trigger's events and actions on the trigger), else on
+`world`; `TriggerSleepAction` and pure natives aren't recorded. A handle
+no native gave (an event's response the game handed in) is `handle <n>`.
+
+The game's `Convert*(n)` is `n` itself (an attack type 3 and an alliance
+type 3 are one number, 0 a value too): a value of a type with a
+`Convert*` native (`race`, `playercolor`, `mapcontrol` ...), as the
+texts declare the natives' parameters and results and the globals, is
+that native's object of its number. A parent type with no `Convert*` of
+its own (`gamestate`: `ConvertIGameState`, `ConvertFGameState`) is the
+one child's object of that number. Their objects are named, as the
+host's are, by the global holding them (`GAME_STATE_TIME_OF_DAY`).
+
+Checked on BootyBay, 5 s, two players against the host's state: what's
+left are the game's own doing the host doesn't model (races and so the
+starting units, gold mines found, the defeat checks, sounds started).

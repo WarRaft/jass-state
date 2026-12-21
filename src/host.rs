@@ -9,27 +9,27 @@ use jass_vm::vm::{Host, IEEE, Outcome, Program, Stop, Thread, Ty, Value, Vm};
 
 /// A native's argument as kept: a value written out, an object.
 #[derive(Clone)]
-enum Arg {
+pub(crate) enum Arg {
     Text(String),
     Object(u32),
 }
 
 /// A native's call.
 #[derive(Clone)]
-struct Call {
-    native: String,
-    args: Vec<Arg>,
+pub(crate) struct Call {
+    pub(crate) native: String,
+    pub(crate) args: Vec<Arg>,
 }
 
 /// An object a native made.
-struct Object {
+pub(crate) struct Object {
     /// The call that made it.
-    made: Call,
-    calls: Vec<Call>,
+    pub(crate) made: Call,
+    pub(crate) calls: Vec<Call>,
     /// The number it was made of: `Player(n)`'s, `ConvertUnitType(n)`'s.
-    number: Option<i32>,
+    pub(crate) number: Option<i32>,
     /// A group's units, a force's players.
-    members: Vec<u32>,
+    pub(crate) members: Vec<u32>,
 }
 
 /// What's on the map: a unit, a destructable, an item.
@@ -251,7 +251,7 @@ fn real_value(x: f32) -> Value {
 /// (its members at the end are), an enumeration (what its function does
 /// is), and letting a temporary object go (a build may let go what World
 /// Editor's script leaks).
-fn bookkeeping(name: &str) -> bool {
+pub(crate) fn bookkeeping(name: &str) -> bool {
     matches!(
         name,
         "GroupAddUnit" | "GroupRemoveUnit" | "GroupClear" | "ForGroup" | "ForceAddPlayer" | "ForceRemovePlayer" | "ForceClear" | "ForForce" | "DestroyGroup" | "DestroyForce" | "RemoveLocation" | "RemoveRect" | "DestroyBoolExpr" | "DestroyCondition" | "DestroyFilter" | "EnumDestructablesInRect" | "EnumItemsInRect"
@@ -259,11 +259,11 @@ fn bookkeeping(name: &str) -> bool {
 }
 
 /// Natives that give what's asked of the game, not a new object.
-fn reads(name: &str) -> bool {
+pub(crate) fn reads(name: &str) -> bool {
     ["Get", "Convert", "Is", "Load", "Player", "Have", "Count", "Timer"].iter().any(|p| name.starts_with(p)) || name == "OrderId"
 }
 
-fn arg(vm: &Vm, v: &Value) -> Arg {
+pub(crate) fn arg(vm: &Vm, v: &Value) -> Arg {
     Arg::Text(match v {
         Value::Int(i) => i.to_string(),
         Value::Real(r) => format!("{:?}", f32::from_bits(*r)),
@@ -277,7 +277,7 @@ fn arg(vm: &Vm, v: &Value) -> Arg {
     })
 }
 
-fn render(c: &Call, names: &[String]) -> String {
+pub(crate) fn render(c: &Call, names: &[String]) -> String {
     let a: Vec<&str> = c
         .args
         .iter()
@@ -574,7 +574,7 @@ impl Virtual {
     }
 
     /// The pure natives, worked out.
-    fn worked_out(name: &str, a: &[Value]) -> Option<Value> {
+    pub(crate) fn worked_out(name: &str, a: &[Value]) -> Option<Value> {
         let r = |i: usize| a.get(i).map(real).unwrap_or(0.0);
         let i = |k: usize| a.get(k).map(int).unwrap_or(0);
         let f = real_value;
@@ -1193,6 +1193,23 @@ pub struct State {
     pub pending: usize,
 }
 
+impl State {
+    /// The state as JSON: `objects` (name → its calls), `world`,
+    /// `globals` (name → value), `problems`, `pending`.
+    pub fn to_json(&self) -> String {
+        serde_json::json!({"objects": self.objects, "world": self.world, "globals": self.globals, "problems": self.problems, "pending": self.pending}).to_string()
+    }
+
+    /// A state [`State::to_json`] wrote.
+    pub fn from_json(text: &str) -> Result<State, String> {
+        let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("a state's JSON: {e}"))?;
+        let strings = |v: &serde_json::Value| -> Vec<String> { v.as_array().map(|l| l.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default() };
+        let objects = v["objects"].as_object().ok_or("a state's JSON has no `objects`")?.iter().map(|(k, c)| (k.clone(), strings(c))).collect();
+        let globals = v["globals"].as_object().ok_or("a state's JSON has no `globals`")?.iter().map(|(k, g)| (k.clone(), g.as_str().unwrap_or_default().to_string())).collect();
+        Ok(State { objects, world: strings(&v["world"]), globals, problems: strings(&v["problems"]), pending: v["pending"].as_u64().unwrap_or(0) as usize })
+    }
+}
+
 /// The program of `script` with the game's `common` and `blizzard`, run
 /// in `game` (no seats: every slot empty): the globals, config, main,
 /// then the game's `seconds` with its chat.
@@ -1220,6 +1237,15 @@ fn run_program(program: Program, game: &Game) -> State {
         host.at_time(s.at, Event::Chat(s.clone()));
     }
     host.play(&vm, game.seconds);
+    let pending = host.queue.len();
+    state_of(&vm, &host.objects, &host.world, host.problems, pending, |_, h| (h != 0).then_some(h))
+}
+
+/// The state a run leaves: `objects` made (1 the first), the calls on
+/// nothing, the VM's globals (a handle in one the object `object` says it
+/// is: the host's own numbers, or a game's handles by a recorder), what
+/// went wrong, what's still to come.
+pub(crate) fn state_of(vm: &Vm, objects: &[Object], world: &[Call], problems: Vec<String>, pending: usize, object: impl Fn(&str, u32) -> Option<u32>) -> State {
     // The globals' values.
     let mut values: Vec<(String, Value)> = Vec::new();
     for (g, d) in vm.program.globals.iter().enumerate() {
@@ -1227,12 +1253,20 @@ fn run_program(program: Program, game: &Game) -> State {
         if d.array {
             for i in 0..vm.global_len(g32) {
                 let v = vm.global_element(g32, i as i32);
-                if v != d.ty.zero() {
+                // A handle 0 is an object too where the game's numbers are
+                // (`ConvertMapControl(0)`).
+                if v != d.ty.zero() || (v == Value::Handle(0) && object(&d.name, 0).is_some()) {
                     values.push((format!("{}[{i}]", d.name), v));
                 }
             }
         } else {
             values.push((d.name.clone(), vm.global(g32)));
+        }
+    }
+    // A handle as the object it is (the host's numbers are its objects').
+    for (n, v) in values.iter_mut() {
+        if let Value::Handle(h) = v {
+            *h = object(n.split('[').next().unwrap_or(n), *h).unwrap_or(0);
         }
     }
     // Names: a holder's, else the made call's (its objects named first).
@@ -1247,8 +1281,8 @@ fn run_program(program: Program, game: &Game) -> State {
     // A group a global of the map holds (Blizzard.j's bj_ ones are its
     // temporaries): its members are the state.
     let kept: HashSet<u32> = values.iter().filter(|(n, _)| !n.starts_with("bj_")).filter_map(|(_, v)| if let Value::Handle(h) = v { Some(*h) } else { None }).collect();
-    let mut names: Vec<String> = Vec::with_capacity(host.objects.len());
-    for (i, o) in host.objects.iter().enumerate() {
+    let mut names: Vec<String> = Vec::with_capacity(objects.len());
+    for (i, o) in objects.iter().enumerate() {
         let n = holder.get(&(i as u32 + 1)).cloned().unwrap_or_else(|| render(&o.made, &names));
         names.push(n);
     }
@@ -1264,7 +1298,7 @@ fn run_program(program: Program, game: &Game) -> State {
         let mut by: Vec<(String, usize)> = ids
             .iter()
             .map(|&i| {
-                let o = &host.objects[i];
+                let o = &objects[i];
                 let held = kept.contains(&(i as u32 + 1));
                 let mut m: Vec<&str> = o.members.iter().filter(|_| held).map(|&h| base[h as usize - 1].as_str()).collect();
                 m.sort();
@@ -1276,8 +1310,8 @@ fn run_program(program: Program, game: &Game) -> State {
             names[i] = format!("{n} #{}", k + 1);
         }
     }
-    let mut objects = BTreeMap::new();
-    for (i, o) in host.objects.iter().enumerate() {
+    let mut out = BTreeMap::new();
+    for (i, o) in objects.iter().enumerate() {
         let mut calls: Vec<String> = o.calls.iter().map(|c| render(c, &names)).collect();
         // A group's or force's members at the end, in their names' order:
         // one a global holds (a temporary one World Editor's script leaks
@@ -1287,7 +1321,7 @@ fn run_program(program: Program, game: &Game) -> State {
             m.sort();
             calls.push(format!("members: {}", m.join(", ")));
         }
-        objects.insert(names[i].clone(), calls);
+        out.insert(names[i].clone(), calls);
     }
     let mut globals = BTreeMap::new();
     for (n, v) in values {
@@ -1297,7 +1331,7 @@ fn run_program(program: Program, game: &Game) -> State {
         };
         globals.insert(n, s);
     }
-    let world = host.world.iter().map(|c| render(c, &names)).collect();
-    State { objects, world, globals, problems: host.problems, pending: host.queue.len() }
+    let world = world.iter().map(|c| render(c, &names)).collect();
+    State { objects: out, world, globals, problems, pending }
 }
 

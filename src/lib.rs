@@ -8,13 +8,17 @@
 //! named by the global holding it or the call that made it, with every
 //! call made on it, the calls on nothing, the globals' values. [`compare`]:
 //! two scripts' virtual maps compared, whatever their order and names.
+//! [`record`]: the same state of a script another host runs (the game,
+//! in wc3-run), told each native's call.
 
 pub mod compare;
 pub mod host;
+pub mod record;
 pub mod tree;
 
 pub use compare::{Comparison, Families, Instances, compare, families, machinery, machinery_object, renames};
 pub use host::{Game, Said, Seat, State, state_with};
+pub use record::Recorder;
 pub use tree::{Function, Options, functions, functions_as, line_diff};
 
 #[cfg(test)]

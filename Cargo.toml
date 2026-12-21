@@ -17,3 +17,5 @@ parser-rs = { path = "../parser-rs" }
 jass-vm = { path = "../jass-vm" }
 # The one JASS compiler: strict JASS to jass-vm's bytecode.
 wc3-build = { path = "../wc3-build" }
+# A state written and read (wc3-run writes the game's, jass_state reads it).
+serde_json = "1"
