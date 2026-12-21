@@ -1,0 +1,19 @@
+[package]
+name = "jass-state"
+version = "0.1.0"
+edition = "2024"
+description = "A Warcraft III map script run on jass-vm with a host that has no game: the virtual map it leaves, and two scripts compared by it"
+license = "CC0-1.0"
+
+[lib]
+name = "jass_state"
+
+[dependencies]
+# The game's JASS read (a map's war3map.j, strict).
+jass-rs = { path = "../jass-rs" }
+# Spans of the trees written.
+parser-rs = { path = "../parser-rs" }
+# The VM the script runs on.
+jass-vm = { path = "../jass-vm" }
+# The one JASS compiler: strict JASS to jass-vm's bytecode.
+wc3-build = { path = "../wc3-build" }
