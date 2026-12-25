@@ -77,8 +77,6 @@ pub fn functions_as(text: &str, o: Options, dialect: jass_rs::lexer::Dialect) ->
         let tree = lines.join("\n");
         let mut taken: Vec<(String, String)> = w.globals.into_iter().chain(w.functions).collect();
         taken.sort_by(|a, b| a.1.cmp(&b.1));
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        tree.hash(&mut h);
         out.push(Function {
             name: f.sig.name.clone(),
             line: f.sig.line + 1,
@@ -94,8 +92,8 @@ pub fn functions_as(text: &str, o: Options, dialect: jass_rs::lexer::Dialect) ->
             reads: u.reads.into_iter().filter(|g| !names.contains(g)).collect(),
             sets: u.sets,
             callers: Vec::new(),
+            hash: hash(&tree),
             tree,
-            hash: format!("{:016x}", h.finish()),
             names: taken,
         });
     }
@@ -113,6 +111,12 @@ pub fn functions_as(text: &str, o: Options, dialect: jass_rs::lexer::Dialect) ->
         f.callers = callers.remove(&f.name).unwrap_or_default();
     }
     Ok(out)
+}
+
+fn hash(tree: &str) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tree.hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 pub(crate) fn collect<'a>(items: &'a [TopLevel], decls: &mut Vec<&'a jass_rs::ast::FunctionDecl>, globals: &mut HashSet<String>) {
@@ -448,3 +452,47 @@ pub fn line_diff(a: &str, b: &str) -> Vec<String> {
     out
 }
 
+
+/// A program of jass-vm (`war3map.jvm`) by functions: each with its
+/// operations as its tree (what they name by its name, not its number in
+/// the program: two builds' numbers differ), and its globals, each with
+/// its type. The function setting the globals' values is `(globals)`.
+#[allow(clippy::type_complexity)]
+pub fn program_functions(program: &[u8]) -> Result<(Vec<Function>, HashMap<String, String>), String> {
+    use jass_vm::vm::{Op, Program, Ty};
+    let p = Program::read(program)?;
+    let class = |c: u32| p.classes.get(c as usize).map_or("?", |c| c.name.as_str());
+    let ty = |t: Ty| match t {
+        Ty::Object(c) => class(c).to_string(),
+        t => format!("{t:?}").to_lowercase(),
+    };
+    let tys = |l: &[Ty]| l.iter().map(|&t| ty(t)).collect::<Vec<_>>().join(", ");
+    let name = |f: u32| if f == p.init { "(globals)" } else { p.functions.get(f as usize).map_or("?", |f| f.name.as_str()) };
+    let global = |g: u32| p.globals.get(g as usize).map_or("?", |g| g.name.as_str());
+    let op = |o: &Op| match *o {
+        Op::Str { d, s } => format!("Str {d} {:?}", p.strings.get(s as usize).map(|s| String::from_utf8_lossy(s))),
+        Op::Code { d, f } => format!("Code {d} {}", name(f)),
+        Op::Global { d, g } => format!("Global {d} {}", global(g)),
+        Op::SetGlobal { g, s } => format!("SetGlobal {} {s}", global(g)),
+        Op::GlobalArray { d, g, i } => format!("GlobalArray {d} {} {i}", global(g)),
+        Op::SetGlobalArray { g, i, s } => format!("SetGlobalArray {} {i} {s}", global(g)),
+        Op::Call { f, args, d } => format!("Call {} {args} {d}", name(f)),
+        Op::Native { n, args, d } => format!("Native {} {args} {d}", p.natives.get(n as usize).map_or("?", |n| n.name.as_str())),
+        Op::New { d, class: c } => format!("New {d} {}", class(c)),
+        Op::Cast { d, s, class: c } => format!("Cast {d} {s} {}", class(c)),
+        Op::At { d, family, i } => format!("At {d} {} {i}", p.classes.iter().find(|c| c.family == family).map_or("?", |c| c.name.as_str())),
+        o => format!("{o:?}"),
+    };
+    let functions = p.functions.iter().enumerate().map(|(i, f)| {
+        let signature = format!("{} takes {} returns {}", name(i as u32), tys(&f.params), ty(f.returns));
+        let mut tree = format!("({}) {}; {}; {}\n", tys(&f.params), ty(f.returns), tys(&f.regs), tys(&f.arrays));
+        for o in &f.code {
+            tree += &op(o);
+            tree.push('\n');
+        }
+        let hash = hash(&tree);
+        Function { name: name(i as u32).to_string(), line: f.lines.first().copied().unwrap_or(0) as usize, signature, calls: Vec::new(), api: Vec::new(), refs: Vec::new(), reads: Vec::new(), sets: Vec::new(), callers: Vec::new(), tree, hash, names: Vec::new() }
+    });
+    let globals = p.globals.iter().map(|g| (g.name.clone(), format!("{}{}", ty(g.ty), if g.array { " array" } else { "" }))).collect();
+    Ok((functions.collect(), globals))
+}

@@ -27,6 +27,8 @@ wc3-run (`WC3RUN_STATE`).
 - `functions` / `functions_as(text, Options, dialect)`: each function's
   calls, references, reads, sets, callers, anonymized tree and hash;
   `line_diff`.
+- `program_functions(bytes)`: the same of a program of jass-vm
+  (`war3map.jvm`): its operations with names for numbers, and its globals.
 - Tests: `cargo test` (`src/tests.rs`, with small common.j pieces of
   their own).
 
