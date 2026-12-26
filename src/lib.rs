@@ -17,7 +17,7 @@ pub mod record;
 pub mod tree;
 
 pub use compare::{Comparison, Families, Instances, compare, families, machinery, machinery_object, renames};
-pub use host::{Game, Said, Seat, State, state_with};
+pub use host::{Game, Said, Seat, Spell, State, state_with};
 pub use record::Recorder;
 pub use tree::{Function, Options, functions, functions_as, line_diff, program_functions};
 

@@ -16,7 +16,7 @@ wc3-run (`WC3RUN_STATE`).
   by the global holding them, else the call that made them, with every
   call on each), calls on nothing (`world`), globals' values, problems,
   what's still pending. `Game`: `seconds` of the game's time after main,
-  `seats` (players, `Seat`), `chat` (`Said`).
+  `seats` (players, `Seat`), `chat` (`Said`), `spells` (`Spell`).
 - `renames(here, there)`: the names `there` has for what `here` names
   otherwise; `State::renamed`; `families(texts)`; `compare(here, there,
   keep_machinery, &families)` → `Comparison`.
@@ -36,7 +36,7 @@ wc3-run (`WC3RUN_STATE`).
 
 - **A host without the game.** It keeps what natives were asked and what
   a script can read back (objects, globals, timers, triggers, groups,
-  hashtables, players, chat as input); what else the game would do is
+  hashtables, players, chat and spells as input); what else the game would do is
   worked out here only as far as Status says.
 - **Order and handle numbers never matter**: objects are named by what made
   them and what was done to them; enumerations go by place, not making.
@@ -47,15 +47,15 @@ wc3-run (`WC3RUN_STATE`).
 
 - Done: objects and calls, hashtables, units, destructables, items and
   their enumerations, groups and forces, time (timers, timer events,
-  waits), deaths and regions, players, chat; comparisons with renames,
+  waits), deaths and regions, players, chat, spells cast; comparisons with renames,
   machinery left out, objects made alike paired, struct instances paired;
   the game's state recorded (`Recorder`: the same as the host's on the
   host's own natives, a test; in the game: BootyBay, Last Guards).
 - The recorder can't know a group's members the game's enumerations put
   in (only `GroupAddUnit`, `GroupRemoveUnit`, `GroupClear` and the
   force's are kept).
-- Not modelled: a player leaving, attacks, casts, items picked, orders,
-  abilities.
+- Not modelled: a player leaving, attacks, items picked, orders, what an
+  ability of the game's does (a spell is its events alone).
 
 ## Reference: the host and the comparison
 
@@ -126,8 +126,25 @@ strings worked out (`StringHash` the game's: jass-rs `string_hash`),
   was typed), `GetEventPlayerChatStringMatched` (what it matched) and
   `GetTriggerEventId` `ConvertPlayerEvent(96)`; `""` outside one. The
   case ignored is the community's word, not checked in Game.dll yet.
+- **Spells** (`spells`, [`Spell`]: `{at, unit, ability, level, target,
+  point}`): a unit casts one to its end: CHANNEL, CAST, EFFECT, FINISH,
+  ENDCAST, one after another at that time, each firing the triggers of
+  `TriggerRegisterUnitEvent` and `TriggerRegisterPlayerUnitEvent` in the
+  order registered while the caster lives. `unit` and `target` are a
+  global's name (`udg_Hero[1]`) or a type's rawcode (the first alive by
+  place). `GetSpellAbilityId`, `GetSpellAbilityUnit`, `GetSpellTarget*`
+  answer; `GetSpellTargetX`, `Y` and `Loc` give the point said, 0 with
+  none (what the game gives them for a cast at a unit isn't checked).
+  Nothing the ability itself does happens.
+- **Abilities:** levels of those the script gives (`UnitAddAbility`,
+  `SetUnitAbilityLevel`, `SelectHeroSkill`) or a spell says; the ones a
+  type has of its own aren't known (0).
+- **Enemies** (`IsUnitEnemy`, `IsUnitAlly`, `IsPlayerEnemy`,
+  `IsPlayerAlly`): players are enemies unless `SetPlayerAlliance` made
+  them passive; player 12 (Neutral Hostile) everyone's, 13 to 15 no
+  one's (this last a host's, not checked in the game).
 - **Not modelled:** the other events of the game (a player leaves, a
-  unit is attacked, casts, picks an item), orders, abilities.
+  unit is attacked, picks an item), orders.
 - **`with`, compared** (`compare`): first the names `with` has for
   what `path` names otherwise (`renames`: two builds' private names,
   `Lib__x` / `Lib_x`), paired by the functions whose `anonymize=all`

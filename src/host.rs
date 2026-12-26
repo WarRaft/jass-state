@@ -78,6 +78,9 @@ enum Registered {
     WidgetDeath(u32),
     /// `TriggerRegisterEnterRegion`, `TriggerRegisterLeaveRegion`.
     Region { region: u32, filter: Option<u32>, enter: bool },
+    /// A unit's or a player's units' spell event ([`SPELL`]'s place).
+    UnitSpell { unit: u32, stage: usize },
+    PlayerUnitSpell { player: u32, stage: usize, filter: Option<u32> },
     /// `TriggerRegisterPlayerChatEvent(t, p, text, exact)`.
     Chat { player: u32, text: String, exact: bool },
 }
@@ -93,6 +96,22 @@ struct Responses {
     /// A chat event's: what was typed and what it matched (by
     /// [`Virtual::said`], 1 the first).
     said: u32,
+    /// A spell event's (by [`Virtual::casts`], 1 the first).
+    cast: u32,
+}
+
+/// A spell's events in the order the game sends them: the numbers of
+/// `EVENT_UNIT_SPELL_*` and of `EVENT_PLAYER_UNIT_SPELL_*` (CHANNEL, CAST,
+/// EFFECT, FINISH, ENDCAST).
+const SPELL: [(i32, i32); 5] = [(289, 272), (290, 273), (291, 274), (292, 275), (293, 276)];
+
+/// What a spell event's natives give.
+#[derive(Clone, Copy)]
+struct Cast {
+    ability: i32,
+    target: u32,
+    x: f32,
+    y: f32,
 }
 
 /// What happens at a time.
@@ -105,6 +124,8 @@ enum Event {
     Periodic { trigger: u32, timeout: f64, periodic: bool },
     /// A player typed a chat message.
     Chat(Said),
+    /// A unit casts a spell.
+    Spell(Spell),
 }
 
 /// A map without the game: what natives were asked.
@@ -156,6 +177,13 @@ pub struct Virtual {
     seats: Vec<Seat>,
     /// Chat events' strings: what was typed, what it matched.
     said: Vec<(String, String)>,
+    /// The spells cast.
+    casts: Vec<Cast>,
+    /// Units' abilities the script gave or a spell said: their levels.
+    abilities: HashMap<(u32, i32), i32>,
+    /// Who holds whom no enemy: `SetPlayerAlliance`'s ALLIANCE_PASSIVE
+    /// (the player, the other).
+    passive: HashSet<(i32, i32)>,
 }
 
 /// The game a map script is run in: `seconds` of its time after main,
@@ -165,6 +193,23 @@ pub struct Game {
     pub seconds: f64,
     pub seats: Vec<Seat>,
     pub chat: Vec<Said>,
+    pub spells: Vec<Spell>,
+}
+
+/// A spell cast to its end at `at` seconds after main: its events sent one
+/// after another. `unit` and `target` (a unit, a destructable, an item): a
+/// global's name (`gg_unit_Hpal_0001`, `udg_Hero[1]`), else a type's
+/// rawcode, the first alive of it by place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spell {
+    pub at: f64,
+    pub unit: String,
+    /// The ability's rawcode.
+    pub ability: i32,
+    /// Its level for the caster (1 when neither this nor the script says).
+    pub level: Option<i32>,
+    pub target: Option<String>,
+    pub point: Option<(f32, f32)>,
 }
 
 /// A chat message: `text` typed by player `player` at `at` seconds after
@@ -454,7 +499,7 @@ impl Virtual {
                     (w.kind == Kind::Unit && w.owner == player && self.passes(vm, filter, h, "a death event's filter"), self.converted("ConvertPlayerUnitEvent", 20))
                 }
                 Registered::WidgetDeath(x) => (x == h, self.converted("ConvertWidgetEvent", 89)),
-                Registered::Region { .. } | Registered::Chat { .. } => (false, 0),
+                Registered::Region { .. } | Registered::Chat { .. } | Registered::UnitSpell { .. } | Registered::PlayerUnitSpell { .. } => (false, 0),
             };
             if fires {
                 let unit = if w.kind == Kind::Unit { h } else { 0 };
@@ -494,6 +539,80 @@ impl Virtual {
                 self.fire_with(vm, t, Responses { player: p, event, said, ..Default::default() }, "a chat event");
             }
         }
+    }
+
+    /// The widget `name` says ([`Spell`]).
+    fn named(&self, vm: &Vm, name: &str) -> Option<u32> {
+        let (global, index) = match name.strip_suffix(']').and_then(|n| n.split_once('[')) {
+            Some((g, i)) => (g, i.trim().parse::<i32>().ok()),
+            None => (name, None),
+        };
+        if let Some(g) = vm.program.globals.iter().position(|g| g.name == global) {
+            let value = match index {
+                Some(i) => vm.global_element(g as u32, i),
+                None if vm.program.globals[g].array => return None,
+                None => vm.global(g as u32),
+            };
+            return if let Value::Handle(h) = value { self.widgets.contains_key(&h).then_some(h) } else { None };
+        }
+        let code: [u8; 4] = name.as_bytes().try_into().ok()?;
+        let ty = i32::from_be_bytes(code);
+        let mut all: Vec<(&u32, &Widget)> = self.widgets.iter().filter(|(_, w)| w.ty == ty && w.alive).collect();
+        all.sort_by(|a, b| a.1.x.total_cmp(&b.1.x).then(a.1.y.total_cmp(&b.1.y)).then(a.0.cmp(b.0)));
+        all.first().map(|(h, _)| **h)
+    }
+
+    /// A unit casts: each of a spell's events fires its triggers, in the
+    /// order registered (while the caster's there).
+    fn cast(&mut self, vm: &Vm, s: &Spell) {
+        let caster = self.named(vm, &s.unit).filter(|h| self.widgets[h].kind == Kind::Unit);
+        let Some(caster) = caster else {
+            self.problems.push(format!("a spell at {} s: no unit {}", s.at, s.unit));
+            return;
+        };
+        let target = match &s.target {
+            None => 0,
+            Some(t) => match self.named(vm, t) {
+                Some(h) => h,
+                None => {
+                    self.problems.push(format!("a spell at {} s: no target {t}", s.at));
+                    return;
+                }
+            },
+        };
+        match s.level {
+            Some(l) => {
+                self.abilities.insert((caster, s.ability), l);
+            }
+            None => {
+                self.abilities.entry((caster, s.ability)).or_insert(1);
+            }
+        }
+        let (x, y) = s.point.unwrap_or((0.0, 0.0));
+        self.casts.push(Cast { ability: s.ability, target, x, y });
+        let cast = self.casts.len() as u32;
+        for (stage, (of_unit, of_player)) in SPELL.into_iter().enumerate() {
+            for (t, reg) in self.registered.clone() {
+                let Some(w) = self.widgets.get(&caster).copied().filter(|w| w.alive) else { return };
+                let event = match reg {
+                    Registered::UnitSpell { unit, stage: k } if unit == caster && k == stage => self.converted("ConvertUnitEvent", of_unit),
+                    Registered::PlayerUnitSpell { player, stage: k, filter } if player == w.owner && k == stage && self.passes(vm, filter, caster, "a spell event's filter") => self.converted("ConvertPlayerUnitEvent", of_player),
+                    _ => continue,
+                };
+                self.fire_with(vm, t, Responses { unit: caster, widget: caster, player: w.owner, event, cast, ..Default::default() }, "a spell event");
+            }
+        }
+    }
+
+    /// Whether player `a` takes `b` for an enemy: another player it isn't
+    /// allied to (ALLIANCE_PASSIVE); Neutral Hostile everyone's, the other
+    /// neutrals no one's.
+    fn enemies(&self, a: i32, b: i32) -> bool {
+        const HOSTILE: i32 = 12;
+        if a == b || a > HOSTILE || b > HOSTILE {
+            return false;
+        }
+        a == HOSTILE || b == HOSTILE || !self.passive.contains(&(a, b))
     }
 
     /// A trigger fired by an event: its conditions, then (all true) its
@@ -562,6 +681,7 @@ impl Virtual {
                     self.expired.pop();
                 }
                 Event::Chat(s) => self.chatted(vm, &s),
+                Event::Spell(s) => self.cast(vm, &s),
                 Event::Periodic { trigger, timeout, periodic } => {
                     self.fire_with(vm, trigger, Responses::default(), "a trigger's timer event");
                     if periodic {
@@ -830,6 +950,9 @@ impl Host for Virtual {
                     if self.is(h(2), "ConvertUnitEvent", 53) {
                         self.registered.push((t, Registered::UnitDeath(u)));
                     }
+                    if let Some(stage) = (0..SPELL.len()).find(|&k| self.is(h(2), "ConvertUnitEvent", SPELL[k].0)) {
+                        self.registered.push((t, Registered::UnitSpell { unit: u, stage }));
+                    }
                 }
                 Value::Unset
             }
@@ -838,8 +961,69 @@ impl Host for Virtual {
                     if self.is(h(2), "ConvertPlayerUnitEvent", 20) {
                         self.registered.push((t, Registered::PlayerUnitDeath { player: p, filter: h(3) }));
                     }
+                    if let Some(stage) = (0..SPELL.len()).find(|&k| self.is(h(2), "ConvertPlayerUnitEvent", SPELL[k].1)) {
+                        self.registered.push((t, Registered::PlayerUnitSpell { player: p, stage, filter: h(3) }));
+                    }
                 }
                 Value::Unset
+            }
+            // A spell event's: what was cast, at what.
+            "GetSpellAbilityUnit" | "GetSpellAbilityId" | "GetSpellTargetUnit" | "GetSpellTargetDestructable" | "GetSpellTargetItem" | "GetSpellTargetX" | "GetSpellTargetY" | "GetSpellTargetLoc" => {
+                let e = self.responses.last().copied().unwrap_or_default();
+                let cast = (e.cast as usize).checked_sub(1).and_then(|k| self.casts.get(k)).copied();
+                let target = |kind: Kind| cast.map(|c| c.target).filter(|t| self.widgets.get(t).is_some_and(|w| w.kind == kind)).unwrap_or(0);
+                return Ok(match name.as_str() {
+                    "GetSpellAbilityUnit" => Value::Handle(cast.map_or(0, |_| e.unit)),
+                    "GetSpellAbilityId" => Value::Int(cast.map_or(0, |c| c.ability)),
+                    "GetSpellTargetUnit" => Value::Handle(target(Kind::Unit)),
+                    "GetSpellTargetDestructable" => Value::Handle(target(Kind::Destructable)),
+                    "GetSpellTargetItem" => Value::Handle(target(Kind::Item)),
+                    "GetSpellTargetX" => real_value(cast.map_or(0.0, |c| c.x)),
+                    "GetSpellTargetY" => real_value(cast.map_or(0.0, |c| c.y)),
+                    _ => match cast {
+                        Some(c) => {
+                            let o = self.object(call);
+                            self.locations.insert(o, (c.x, c.y));
+                            Value::Handle(o)
+                        }
+                        None => Value::Handle(0),
+                    },
+                });
+            }
+            // Abilities the script gives and their levels.
+            "GetUnitAbilityLevel" => return Ok(Value::Int(h(0).and_then(|u| self.abilities.get(&(u, i(1))).copied()).unwrap_or(0))),
+            "UnitAddAbility" => Value::Bool(h(0).is_some_and(|u| self.abilities.insert((u, i(1)), 1).is_none())),
+            "UnitRemoveAbility" => Value::Bool(h(0).is_some_and(|u| self.abilities.remove(&(u, i(1))).is_some())),
+            "SetUnitAbilityLevel" => {
+                let had = h(0).and_then(|u| self.abilities.get_mut(&(u, i(1))));
+                Value::Int(had.map_or(0, |l| {
+                    *l = i(2);
+                    *l
+                }))
+            }
+            "SelectHeroSkill" => {
+                if let Some(u) = h(0) {
+                    *self.abilities.entry((u, i(1))).or_insert(0) += 1;
+                }
+                Value::Unset
+            }
+            // Who's whose enemy.
+            "SetPlayerAlliance" => {
+                if let (Some(a), Some(b)) = (self.number(h(0).as_ref()), self.number(h(1).as_ref()))
+                    && self.is(h(2), "ConvertAllianceType", 0)
+                {
+                    if matches!(args.get(3), Some(Value::Bool(true))) {
+                        self.passive.insert((a, b));
+                    } else {
+                        self.passive.remove(&(a, b));
+                    }
+                }
+                Value::Unset
+            }
+            "IsUnitEnemy" | "IsUnitAlly" | "IsPlayerEnemy" | "IsPlayerAlly" => {
+                let a = if name.starts_with("IsUnit") { w(self, 0).map(|w| w.owner) } else { h(0) };
+                let (Some(a), Some(b)) = (self.number(a.as_ref()), self.number(h(1).as_ref())) else { return Ok(Value::Bool(false)) };
+                return Ok(Value::Bool(self.enemies(a, b) == name.ends_with("Enemy")));
             }
             "TriggerRegisterDeathEvent" => {
                 if let (Some(t), Some(w)) = (h(0), h(1)) {
@@ -1235,6 +1419,9 @@ fn run_program(program: Program, game: &Game) -> State {
     // Messages after what main set up, in their order at a time.
     for s in &game.chat {
         host.at_time(s.at, Event::Chat(s.clone()));
+    }
+    for s in &game.spells {
+        host.at_time(s.at, Event::Spell(s.clone()));
     }
     host.play(&vm, game.seconds);
     let pending = host.queue.len();

@@ -897,10 +897,89 @@ endfunction
         seconds: 5.0,
         seats: vec![Seat::user(0), Seat::user(1)],
         chat: vec![said(1.0, 0, "-AP"), said(1.0, 0, "-ap now"), said(2.0, 1, "let's GO"), said(9.0, 1, "late")],
+        ..Default::default()
     };
     let s = state_with(common.as_bytes(), b"", src.as_bytes(), &game).unwrap();
     assert!(s.problems.is_empty(), "{:?}", s.problems);
     assert_eq!(s.globals["udg_log"], "\"0:-ap=-AP;1:go=let's GO;1:=let's GO;\"");
+}
+
+/// A spell cast: its events in their order, what they give, the caster by
+/// its global or its type, the enemies around the target.
+#[test]
+fn a_spell_fires_its_events() {
+    let common = format!("{WORLD}
+type unitevent extends handle
+type playerunitevent extends handle
+type alliancetype extends handle
+constant native ConvertUnitEvent takes integer i returns unitevent
+constant native ConvertPlayerUnitEvent takes integer i returns playerunitevent
+constant native ConvertAllianceType takes integer i returns alliancetype
+native TriggerRegisterUnitEvent takes trigger whichTrigger, unit whichUnit, unitevent whichEvent returns event
+native TriggerRegisterPlayerUnitEvent takes trigger whichTrigger, player whichPlayer, playerunitevent whichPlayerUnitEvent, boolexpr filter returns event
+native SetPlayerAlliance takes player sourcePlayer, player otherPlayer, alliancetype whichAllianceSetting, boolean value returns nothing
+constant native GetTriggerUnit takes nothing returns unit
+constant native GetSpellAbilityId takes nothing returns integer
+constant native GetSpellTargetUnit takes nothing returns unit
+constant native GetSpellTargetX takes nothing returns real
+native GetUnitAbilityLevel takes unit whichUnit, integer abilcode returns integer
+constant native IsUnitEnemy takes unit whichUnit, player whichPlayer returns boolean
+native I2S takes integer i returns string
+native R2S takes real r returns string
+");
+    let src = "globals
+    string udg_log = \"\"
+    unit udg_hero = null
+    unit array udg_foe
+endglobals
+function Enemy takes nothing returns boolean
+    return IsUnitEnemy(GetFilterUnit(), Player(0))
+endfunction
+function Count takes nothing returns nothing
+    set udg_log = udg_log + \"e\"
+endfunction
+function Channel takes nothing returns nothing
+    set udg_log = udg_log + \"channel;\"
+endfunction
+function Effect takes nothing returns nothing
+    local group g = CreateGroup()
+    set udg_log = udg_log + I2S(GetSpellAbilityId()) + \" \" + I2S(GetUnitAbilityLevel(GetTriggerUnit(), GetSpellAbilityId())) + \" \" + R2S(GetSpellTargetX()) + \" \"
+    if GetSpellTargetUnit() == udg_foe[2] then
+        set udg_log = udg_log + \"foe \"
+    endif
+    call GroupEnumUnitsInRange(g, 0, 0, 5000, Filter(function Enemy))
+    call ForGroup(g, function Count)
+    set udg_log = udg_log + \";\"
+endfunction
+function config takes nothing returns nothing
+    call SetPlayerAlliance(Player(2), Player(0), ConvertAllianceType(0), true)
+endfunction
+function main takes nothing returns nothing
+    local trigger t = CreateTrigger()
+    set udg_hero = CreateUnit(Player(0), 'Hpal', 0, 0, 0)
+    call CreateUnit(Player(2), 'hfoo', 50, 0, 0)
+    call CreateUnit(Player(12), 'hfoo', 60, 0, 0)
+    set udg_foe[2] = CreateUnit(Player(1), 'hfoo', 100, 0, 0)
+    call TriggerRegisterPlayerUnitEvent(t, Player(0), ConvertPlayerUnitEvent(274), null)
+    call TriggerAddAction(t, function Effect)
+    set t = CreateTrigger()
+    call TriggerRegisterUnitEvent(t, udg_hero, ConvertUnitEvent(289))
+    call TriggerAddAction(t, function Channel)
+endfunction
+";
+    let spell = |at: f64, unit: &str| crate::Spell { at, unit: unit.into(), ability: 7, level: None, target: None, point: None };
+    let game = Game {
+        seconds: 5.0,
+        spells: vec![
+            crate::Spell { point: Some((30.0, 0.0)), level: Some(3), ..spell(1.0, "udg_hero") },
+            crate::Spell { target: Some("udg_foe[2]".into()), ..spell(2.0, "Hpal") },
+            spell(3.0, "Hamg"),
+        ],
+        ..Default::default()
+    };
+    let s = state_with(common.as_bytes(), b"", src.as_bytes(), &game).unwrap();
+    assert_eq!(s.problems, ["a spell at 3 s: no unit Hamg"]);
+    assert_eq!(s.globals["udg_log"], "\"channel;7 3 30.000 ee;channel;7 3 0.000 foe ee;\"");
 }
 
 /// A host that runs natives as the virtual one and tells a recorder each
