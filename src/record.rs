@@ -22,7 +22,7 @@ use jass_rs::ast::TopLevel;
 
 use jass_vm::vm::{Ty, Value, Vm};
 
-use crate::host::{Arg, Call, Object, State, Virtual, arg, bookkeeping, reads, state_of};
+use crate::host::{Arg, Call, Object, State, Virtual, arg_or_id, bookkeeping, reads, state_of};
 
 /// What natives were asked by a script the game runs.
 #[derive(Default)]
@@ -32,6 +32,8 @@ pub struct Recorder {
     of: HashMap<u32, u32>,
     /// A `Convert*` type's number: its object.
     numbered: HashMap<(String, i32), u32>,
+    /// Numbers `GetHandleId` gave: their objects.
+    ids: HashMap<i32, u32>,
     world: Vec<Call>,
     /// Natives' parameters' and results' types, globals' types, and the
     /// `Convert*` native of a type, from the texts.
@@ -143,7 +145,7 @@ impl Recorder {
                 let h = *h;
                 Arg::Object(self.object(h, || Call { native: format!("handle {h}"), args: Vec::new() }))
             }
-            v => arg(vm, v),
+            v => arg_or_id(vm, v, &self.ids),
         }
     }
 
@@ -162,6 +164,10 @@ impl Recorder {
             return;
         }
         let first = call.args.iter().find_map(|a| if let Arg::Object(o) = a { Some(*o) } else { None });
+        if let ("GetHandleId", Some(o), Value::Int(i)) = (name, first, value) {
+            self.ids.insert(*i, o);
+            return;
+        }
         if let (Ty::Handle, Value::Handle(h)) = (returns, value) {
             if *h == 0 {
                 return;
@@ -218,6 +224,6 @@ impl Recorder {
             let t = self.globals.get(g)?;
             if self.convert.contains_key(t) { self.numbered.get(&(t.clone(), h as i32)).copied() } else if t == "handle" || t == "agent" { None } else { self.number_of_child(t, h) }
         };
-        state_of(vm, &self.objects, &self.world, self.problems.clone(), 0, |g, h| numbered(g, h).or_else(|| (h != 0).then(|| self.of.get(&h).copied()).flatten()))
+        state_of(vm, &self.objects, &self.world, self.problems.clone(), 0, &self.ids, |g, h| numbered(g, h).or_else(|| (h != 0).then(|| self.of.get(&h).copied()).flatten()))
     }
 }

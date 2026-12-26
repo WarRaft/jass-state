@@ -1130,3 +1130,31 @@ endfunction
     assert_eq!(s.globals["PLAYER_COLOR_RED"], "PLAYER_COLOR_RED");
     assert_eq!(s.globals["ALLIANCE_SHARED_XP"], "ALLIANCE_SHARED_XP");
 }
+
+/// A number per object: rows of a hashtable by `GetHandleId` apart, null
+/// 0; a number written as the object it is, whatever the order made.
+#[test]
+fn a_handles_number_is_its_own_and_said_as_the_object() {
+    let common = format!("{TABLES}native GetHandleId takes handle h returns integer\n");
+    let src = |main: &str| format!("globals\n    hashtable h = null\n    unit a = null\n    unit b = null\n    integer id = 0\n    integer none = 1\n    real r = 0.0\nendglobals\nfunction config takes nothing returns nothing\nendfunction\nfunction main takes nothing returns nothing\n    set h = InitHashtable()\n{main}    call SaveReal(h, GetHandleId(a), 0, 1.5)\n    call SaveReal(h, GetHandleId(b), 0, 2.5)\n    set r = LoadReal(h, GetHandleId(a), 0)\n    set id = GetHandleId(b)\n    set none = GetHandleId(null)\nendfunction\n");
+    let (a, b) = ("    set a = CreateUnit(Player(0), 1, 0.0, 0.0, 0.0)\n", "    set b = CreateUnit(Player(0), 1, 0.0, 0.0, 0.0)\n");
+    let run = |s: String| state(common.as_bytes(), b"", s.as_bytes(), 0.0).unwrap();
+    let s = run(src(&format!("{a}{b}")));
+    assert!(s.problems.is_empty(), "{:?}", s.problems);
+    assert_eq!((s.globals["r"].as_str(), s.globals["id"].as_str(), s.globals["none"].as_str()), ("1.5", "GetHandleId(b)", "0"));
+    assert!(s.objects["h"].contains(&"SaveReal(h, GetHandleId(a), 0, 1.5)".to_string()), "{:?}", s.objects["h"]);
+    // Made in another order: the same state.
+    let other = run(src(&format!("{b}{a}")));
+    assert_eq!((s.objects, s.globals), (other.objects, other.globals));
+}
+
+/// `UnitAlive`: made, killed, none.
+#[test]
+fn a_unit_alive_till_its_killed() {
+    let common = format!("{TABLES}native KillUnit takes unit whichUnit returns nothing\n");
+    let src = "native UnitAlive takes unit id returns boolean\nglobals\n    unit u = null\n    boolean array b\nendglobals\nfunction config takes nothing returns nothing\nendfunction\nfunction main takes nothing returns nothing\n    set b[0] = UnitAlive(u)\n    set u = CreateUnit(Player(0), 1, 0.0, 0.0, 0.0)\n    set b[1] = UnitAlive(u)\n    call KillUnit(u)\n    set b[2] = UnitAlive(u)\nendfunction\n";
+    let s = state(common.as_bytes(), b"", src.as_bytes(), 0.0).unwrap();
+    assert!(s.problems.is_empty(), "{:?}", s.problems);
+    let b = |i: usize| s.globals.get(&format!("b[{i}]")).is_some_and(|v| v == "true");
+    assert_eq!((b(0), b(1), b(2)), (false, true, false));
+}

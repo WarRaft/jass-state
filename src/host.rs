@@ -12,6 +12,8 @@ use jass_vm::vm::{Host, IEEE, Outcome, Program, Stop, Thread, Ty, Value, Vm};
 pub(crate) enum Arg {
     Text(String),
     Object(u32),
+    /// An object's number the script was given (`GetHandleId`).
+    Id(u32),
 }
 
 /// A native's call.
@@ -184,7 +186,12 @@ pub struct Virtual {
     /// Who holds whom no enemy: `SetPlayerAlliance`'s ALLIANCE_PASSIVE
     /// (the player, the other).
     passive: HashSet<(i32, i32)>,
+    /// Numbers `GetHandleId` gave: their objects.
+    ids: HashMap<i32, u32>,
 }
+
+/// `GetHandleId` of the first object: the game's numbers start here.
+const FIRST_ID: i32 = 0x100000;
 
 /// The game a map script is run in: `seconds` of its time after main,
 /// its players ([`Seat`]), what they type ([`Said`]).
@@ -322,13 +329,24 @@ pub(crate) fn arg(vm: &Vm, v: &Value) -> Arg {
     })
 }
 
+/// [`arg`], an integer that's a number `GetHandleId` gave (`ids`) as the
+/// object it is: numbers never matter.
+pub(crate) fn arg_or_id(vm: &Vm, v: &Value, ids: &HashMap<i32, u32>) -> Arg {
+    match v {
+        Value::Int(i) if ids.contains_key(i) => Arg::Id(ids[i]),
+        v => arg(vm, v),
+    }
+}
+
 pub(crate) fn render(c: &Call, names: &[String]) -> String {
-    let a: Vec<&str> = c
+    let name = |h: &u32| names.get(*h as usize - 1).map_or("?", String::as_str);
+    let a: Vec<String> = c
         .args
         .iter()
         .map(|a| match a {
-            Arg::Text(t) => t.as_str(),
-            Arg::Object(h) => names.get(*h as usize - 1).map_or("?", String::as_str),
+            Arg::Text(t) => t.clone(),
+            Arg::Object(h) => name(h).to_string(),
+            Arg::Id(h) => format!("GetHandleId({})", name(h)),
         })
         .collect();
     format!("{}({})", c.native, a.join(", "))
@@ -752,7 +770,7 @@ impl Host for Virtual {
             let id = self.seats.iter().find(|s| !s.computer).map_or(0, |s| s.id);
             (name, args) = ("Player".into(), vec![Value::Int(id)]);
         }
-        let call = Call { native: name.clone(), args: args.iter().map(|a| arg(vm, a)).collect() };
+        let call = Call { native: name.clone(), args: args.iter().map(|a| arg_or_id(vm, a, &self.ids)).collect() };
         let what = || render(&call, &[]);
         let handles: Vec<u32> = args.iter().filter_map(|a| if let Value::Handle(h) = a { (*h != 0).then_some(*h) } else { None }).collect();
         let h = |k: usize| match args.get(k) {
@@ -838,6 +856,14 @@ impl Host for Virtual {
                 Value::Unset
             }
             "IsTriggerEnabled" => return Ok(Value::Bool(h(0).is_some_and(|t| !self.off.contains(&t)))),
+            // One number per object, as the game gives (its own aren't known).
+            "GetHandleId" => {
+                return Ok(Value::Int(h(0).map_or(0, |h| {
+                    let id = FIRST_ID + h as i32 - 1;
+                    self.ids.insert(id, h);
+                    id
+                })));
+            }
             "GetTriggeringTrigger" => return Ok(Value::Handle(self.triggering.last().copied().unwrap_or(0))),
             "TriggerRegisterTimerEvent" => {
                 if let Some(t) = h(0) {
@@ -1311,10 +1337,12 @@ impl Host for Virtual {
             // A unit's life: 100 alive, 0 dead; a type: only dead is known.
             "GetUnitState" => return Ok(real_value(if self.number(h(1).as_ref()).is_some_and(|s| s <= 1) && w(self, 0).is_some_and(|w| w.alive) { 100.0 } else { 0.0 })),
             "GetWidgetLife" | "GetDestructableLife" | "GetDestructableMaxLife" => return Ok(real_value(if w(self, 0).is_some_and(|w| w.alive) { 100.0 } else { 0.0 })),
+            // `common.ai`'s, which Fix writes for a life over 0.405.
+            "UnitAlive" => return Ok(Value::Bool(w(self, 0).is_some_and(|w| w.alive))),
             "IsUnitType" => return Ok(Value::Bool(self.number(h(1).as_ref()) == Some(1) && w(self, 0).is_some_and(|w| !w.alive))),
             _ => match returns {
                 Ty::Handle if reads(&name) => {
-                    let key = format!("{}({})", name, call.args.iter().map(|a| match a { Arg::Text(t) => t.clone(), Arg::Object(h) => format!("#{h}") }).collect::<Vec<_>>().join(", "));
+                    let key = format!("{}({})", name, call.args.iter().map(|a| match a { Arg::Text(t) => t.clone(), Arg::Object(h) => format!("#{h}"), Arg::Id(h) => format!("id #{h}") }).collect::<Vec<_>>().join(", "));
                     if let Some(&o) = self.same.get(&key) {
                         return Ok(Value::Handle(o));
                     }
@@ -1425,14 +1453,14 @@ fn run_program(program: Program, game: &Game) -> State {
     }
     host.play(&vm, game.seconds);
     let pending = host.queue.len();
-    state_of(&vm, &host.objects, &host.world, host.problems, pending, |_, h| (h != 0).then_some(h))
+    state_of(&vm, &host.objects, &host.world, host.problems, pending, &host.ids, |_, h| (h != 0).then_some(h))
 }
 
 /// The state a run leaves: `objects` made (1 the first), the calls on
 /// nothing, the VM's globals (a handle in one the object `object` says it
 /// is: the host's own numbers, or a game's handles by a recorder), what
 /// went wrong, what's still to come.
-pub(crate) fn state_of(vm: &Vm, objects: &[Object], world: &[Call], problems: Vec<String>, pending: usize, object: impl Fn(&str, u32) -> Option<u32>) -> State {
+pub(crate) fn state_of(vm: &Vm, objects: &[Object], world: &[Call], problems: Vec<String>, pending: usize, ids: &HashMap<i32, u32>, object: impl Fn(&str, u32) -> Option<u32>) -> State {
     // The globals' values.
     let mut values: Vec<(String, Value)> = Vec::new();
     for (g, d) in vm.program.globals.iter().enumerate() {
@@ -1512,9 +1540,10 @@ pub(crate) fn state_of(vm: &Vm, objects: &[Object], world: &[Call], problems: Ve
     }
     let mut globals = BTreeMap::new();
     for (n, v) in values {
-        let s = match arg(&vm, &v) {
+        let s = match arg_or_id(vm, &v, ids) {
             Arg::Text(t) => t,
             Arg::Object(h) => names.get(h as usize - 1).cloned().unwrap_or_else(|| format!("handle {h}")),
+            Arg::Id(h) => format!("GetHandleId({})", names.get(h as usize - 1).map_or("?", String::as_str)),
         };
         globals.insert(n, s);
     }

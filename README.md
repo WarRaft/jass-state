@@ -69,7 +69,10 @@ names), the same names told apart by what was done to them (`#1`,
 first object, else on nothing (`world`). Natives that read (`Get*`,
 `Convert*`, `Is*`, `Player` ...) give one object per call; numbers and
 strings worked out (`StringHash` the game's: jass-rs `string_hash`),
-`GetRandom*` the lowest, the rest zero.
+`GetRandom*` the lowest, `GetHandleId` a number of the object's own
+(from 0x100000; written `GetHandleId(<object>)` in calls and globals, so
+numbers never matter there either), `UnitAlive` true till the unit is
+killed, the rest zero.
 - **Hashtables** keep values by table, parent and child key, and kind
   (integer, real, boolean, string, handle apart, as the game: `LoadInteger`
   after `SaveReal` gives 0): `Save*`, `Load*`, `HaveSaved*`,
